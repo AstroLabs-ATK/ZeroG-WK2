@@ -3,10 +3,10 @@ on:
   push:
   workflow_dispatch:
 jobs:
-  b5:
+  checks:
+    # Fast checks on every push: PC tests and a syntax check of every Vita source against the real VitaSDK / vita2d / taiHEN headers.
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: vitasdk/vitasdk:latest
     steps:
       - uses: actions/checkout@v4
       - name: Merge zerog_part* folders into one tree (GitHub web upload limits files per commit)
@@ -18,33 +18,19 @@ jobs:
             for d in $parts; do cp -a "$d"/. zerog_merged/; rm -rf "$d"; done
             echo "merged: $(find zerog_merged -type f | wc -l) files"
           fi
-      - name: Merge uploaded zerog_part folders into the repo root (does nothing if there are none)
-        run: |
-          for d in zerog_part*; do
-            if [ -d "$d" ]; then cp -r "$d"/. . && echo "merged $d"; fi
-          done
-      - name: Locate project
-        run: |
-          B5=$(dirname "$(find . -path '*/vita/b5_bench/suite_o2.cpp' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")
-          [ "$B5" = "." ] && { echo "suite_o2.cpp not found"; find . -name '*.cpp' | head -50; exit 1; }
-          ROOT=$(dirname "$(dirname "$B5")")
-          echo "B5=$B5" >> $GITHUB_ENV
-          echo "ROOT=$ROOT" >> $GITHUB_ENV
-          echo "B5=$B5 ROOT=$ROOT"
-      - name: Host compile check (no run)
-        run: |
-          g++ -std=c++17 -O2 -fsyntax-only -I$ROOT/include -I$B5 $B5/suite_o2.cpp
-      - name: Build VPK
-        run: |
-          cd $B5 && cmake -S . -B build && cmake --build build --verbose
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zerog_b5_vpk
-          path: ${{ env.B5 }}/build/zerog_b5.vpk
-  m1:
+      - name: Locate the zerog folder
+        run: echo "ZR=$(cd "$(dirname "$(find . -path '*/vita/system/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")/../.." && pwd)" >> $GITHUB_ENV
+      - name: PC tests
+        run: cd $ZR && { make test > /tmp/t.log 2>&1; r=$?; tail -5 /tmp/t.log; exit $r; }
+      - name: Syntax check of every Vita source (real VitaSDK headers)
+        run: cd $ZR && sh tools/vita_syntax_check.sh
+
+  deep_checks:
+    # Slower: the PC tests under AddressSanitizer / UBSan, and PNG previews of every app screen (each app's own drawing code run on a
+    # PC stand-in; start screens only). Runs only when started by hand: Actions tab > Build Vita test apps > Run workflow.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    container: vitasdk/vitasdk:latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Merge zerog_part* folders into one tree (GitHub web upload limits files per commit)
@@ -56,36 +42,29 @@ jobs:
             for d in $parts; do cp -a "$d"/. zerog_merged/; rm -rf "$d"; done
             echo "merged: $(find zerog_merged -type f | wc -l) files"
           fi
-      - name: Merge uploaded zerog_part folders into the repo root (does nothing if there are none)
+      - name: Locate the zerog folder
+        run: echo "ZR=$(cd "$(dirname "$(find . -path '*/vita/system/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")/../.." && pwd)" >> $GITHUB_ENV
+      - name: PC tests under AddressSanitizer / UBSan
+        run: cd $ZR && { make test-san > /tmp/s.log 2>&1; r=$?; tail -5 /tmp/s.log; exit $r; }
+      - name: Screen previews
         run: |
-          for d in zerog_part*; do
-            if [ -d "$d" ]; then cp -r "$d"/. . && echo "merged $d"; fi
+          pip install --quiet cairocffi pillow
+          cd $ZR && mkdir -p previews
+          for t in haze nebula graphite; do
+            g++ -std=c++17 -O1 -Iinclude -Ivita/fx/app tools/ui_preview/fx_preview.cpp -o /tmp/fxprev && mkdir -p /tmp/uiprev && /tmp/fxprev $t
+            g++ -std=c++17 -O1 -Iinclude tools/ui_preview/summer_preview.cpp -o /tmp/sumprev && /tmp/sumprev $t
+            g++ -std=c++17 -O1 -Iinclude tools/ui_preview/kit_preview.cpp -o /tmp/kitprev && /tmp/kitprev $t
+            g++ -std=c++17 -O1 -Iinclude tools/ui_preview/player_preview.cpp -o /tmp/plprev && /tmp/plprev $t
           done
-      - name: Locate project
-        run: |
-          M1=$(dirname "$(find . -path '*/vita/m1_audio/main.cpp' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")
-          [ "$M1" = "." ] && { echo "m1_audio/main.cpp not found"; exit 1; }
-          ROOT=$(dirname "$(dirname "$M1")")
-          echo "M1=$M1" >> $GITHUB_ENV
-          echo "ROOT=$ROOT" >> $GITHUB_ENV
-      - name: Host build and 10 s smoke run (PC stand-in, no Vita)
-        run: |
-          g++ -std=c++17 -O2 -Wall -Wextra -I$ROOT/include -I$M1 -pthread $M1/main.cpp $M1/platform.cpp -o /tmp/m1_pc
-          ZEROG_M1_SECONDS=10 /tmp/m1_pc && tail -3 /tmp/zerog_m1/M1_log.csv
-      - name: Build VPK
-        run: |
-          cd $M1 && cmake -S . -B build && cmake --build build --verbose
-      - name: Segment layout (diagnostic only, runs even if the build failed)
-        if: always()
-        run: |
-          echo "== program headers"; $VITASDK/bin/arm-vita-eabi-readelf -lW $M1/build/zerog_m1 || true
-          echo "== sections"; $VITASDK/bin/arm-vita-eabi-readelf -SW $M1/build/zerog_m1 || true
-          echo "== default linker script, layout lines"; $VITASDK/bin/arm-vita-eabi-ld --verbose | grep -n -i -E "SEGMENT|ALIGN *\(|PAGESIZE|SEARCH_DIR|\.data |\.text |\.rodata " || true
-          echo "== gcc link spec"; $VITASDK/bin/arm-vita-eabi-gcc -dumpspecs | grep -i -A3 "^\*link:" || true
+          for f in /tmp/uiprev/*.txt; do python3 tools/ui_preview/render.py $f previews/$(basename ${f%.txt}).png; done
+          for a in texgen prism lab; do sh tools/ui_preview/shim_app.sh vita/$a/main.cpp previews/app_$a.png 4 || true; done
+          sh tools/ui_preview/shim_app.sh vita/system/system_main.cpp previews/app_system.png 3 || true
+          for a in doctor speed tidy plugins perf setup hud; do sh tools/ui_preview/shim_app.sh vita/system/$a.cpp previews/tool_$a.png 4 -Ivita/system || true; done
+          sh tools/ui_preview/shim_app.sh vita/ccremote/main.cpp previews/app_ccremote.png 4 -Ivita/usb/upstream/include || true
       - uses: actions/upload-artifact@v4
         with:
-          name: zerog_m1_vpk
-          path: ${{ env.M1 }}/build/zerog_m1.vpk
+          name: zerog_screen_previews
+          path: ${{ env.ZR }}/previews
 
   fx:
     runs-on: ubuntu-latest
@@ -116,7 +95,7 @@ jobs:
       - name: PC tests (effects chain, port routing, settings model)
         run: |
           apt-get update -qq && apt-get install -y -qq make g++ >/dev/null 2>&1 || true
-          cd $ROOT && make test 2>&1 | tail -5
+          cd $ROOT && { make test > /tmp/tests.log 2>&1; r=$?; tail -5 /tmp/tests.log; exit $r; }
       - name: Build kernel mailbox, audio plugin, settings VPK, boot plugin
         run: |
           cd $FX && cmake -S . -B build && cmake --build build --verbose
@@ -196,13 +175,12 @@ jobs:
           H=$(dirname "$(find . -path '*/vita/hud/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")
           [ "$H" = "." ] && { echo "vita/hud not found"; exit 1; }
           echo "H=$H" >> $GITHUB_ENV
-      - name: Build HUD plugin and settings VPK
+      - name: Build the HUD plugin (its settings screen is in FLUX CAPACITOR)
         run: cd $H && cmake -S . -B build && cmake --build build --verbose
       - uses: actions/upload-artifact@v4
         with:
           name: zerog_hud
           path: |
-            ${{ env.H }}/build/zerog_hud.vpk
             ${{ env.H }}/build/zghud.suprx
 
   space:
@@ -268,137 +246,6 @@ jobs:
         with:
           name: zerog_player_vpk
           path: ${{ env.P }}/build/zerog_player.vpk
-
-  perf:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    container: vitasdk/vitasdk:latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Merge zerog_part* folders into one tree (GitHub web upload limits files per commit)
-        run: |
-          set -e
-          parts=$(find . -maxdepth 2 -type d -name 'zerog_part*' -not -path './.git/*' | sort)
-          if [ -n "$parts" ]; then
-            mkdir -p zerog_merged
-            for d in $parts; do cp -a "$d"/. zerog_merged/; rm -rf "$d"; done
-            echo "merged: $(find zerog_merged -type f | wc -l) files"
-          fi
-      - name: Merge uploaded zerog_part folders into the repo root (does nothing if there are none)
-        run: |
-          for d in zerog_part*; do
-            if [ -d "$d" ]; then cp -r "$d"/. . && echo "merged $d"; fi
-          done
-      - name: Locate project
-        run: |
-          P=$(dirname "$(find . -path '*/vita/perf/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")
-          [ "$P" = "." ] && { echo "vita/perf not found"; exit 1; }
-          echo "P=$P" >> $GITHUB_ENV
-      - name: Build perf VPK
-        run: cd $P && cmake -S . -B build && cmake --build build --verbose
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zerog_perf_vpk
-          path: ${{ env.P }}/build/zerog_perf.vpk
-
-  speed:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    container: vitasdk/vitasdk:latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Merge zerog_part* folders into one tree (GitHub web upload limits files per commit)
-        run: |
-          set -e
-          parts=$(find . -maxdepth 2 -type d -name 'zerog_part*' -not -path './.git/*' | sort)
-          if [ -n "$parts" ]; then
-            mkdir -p zerog_merged
-            for d in $parts; do cp -a "$d"/. zerog_merged/; rm -rf "$d"; done
-            echo "merged: $(find zerog_merged -type f | wc -l) files"
-          fi
-      - name: Merge uploaded zerog_part folders into the repo root (does nothing if there are none)
-        run: |
-          for d in zerog_part*; do
-            if [ -d "$d" ]; then cp -r "$d"/. . && echo "merged $d"; fi
-          done
-      - name: Locate project
-        run: |
-          SPD=$(dirname "$(find . -path '*/vita/speed/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")
-          [ "$SPD" = "." ] && { echo "vita/speed not found"; exit 1; }
-          echo "SPD=$SPD" >> $GITHUB_ENV
-      - name: Build Speedcheck VPK
-        run: cd $SPD && cmake -S . -B build && cmake --build build --verbose
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zerog_speed
-          path: |
-            ${{ env.SPD }}/build/zerog_speed.vpk
-
-  doctor:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    container: vitasdk/vitasdk:latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Merge zerog_part* folders into one tree (GitHub web upload limits files per commit)
-        run: |
-          set -e
-          parts=$(find . -maxdepth 2 -type d -name 'zerog_part*' -not -path './.git/*' | sort)
-          if [ -n "$parts" ]; then
-            mkdir -p zerog_merged
-            for d in $parts; do cp -a "$d"/. zerog_merged/; rm -rf "$d"; done
-            echo "merged: $(find zerog_merged -type f | wc -l) files"
-          fi
-      - name: Merge uploaded zerog_part folders into the repo root (does nothing if there are none)
-        run: |
-          for d in zerog_part*; do
-            if [ -d "$d" ]; then cp -r "$d"/. . && echo "merged $d"; fi
-          done
-      - name: Locate project
-        run: |
-          DOC=$(dirname "$(find . -path '*/vita/doctor/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")
-          [ "$DOC" = "." ] && { echo "vita/doctor not found"; exit 1; }
-          echo "DOC=$DOC" >> $GITHUB_ENV
-      - name: Build Boot Doctor VPK
-        run: cd $DOC && cmake -S . -B build && cmake --build build --verbose
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zerog_doctor
-          path: |
-            ${{ env.DOC }}/build/zerog_doctor.vpk
-
-  tidy:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    container: vitasdk/vitasdk:latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Merge zerog_part* folders into one tree (GitHub web upload limits files per commit)
-        run: |
-          set -e
-          parts=$(find . -maxdepth 2 -type d -name 'zerog_part*' -not -path './.git/*' | sort)
-          if [ -n "$parts" ]; then
-            mkdir -p zerog_merged
-            for d in $parts; do cp -a "$d"/. zerog_merged/; rm -rf "$d"; done
-            echo "merged: $(find zerog_merged -type f | wc -l) files"
-          fi
-      - name: Merge uploaded zerog_part folders into the repo root (does nothing if there are none)
-        run: |
-          for d in zerog_part*; do
-            if [ -d "$d" ]; then cp -r "$d"/. . && echo "merged $d"; fi
-          done
-      - name: Locate project
-        run: |
-          TDY=$(dirname "$(find . -path '*/vita/tidy/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")
-          [ "$TDY" = "." ] && { echo "vita/tidy not found"; exit 1; }
-          echo "TDY=$TDY" >> $GITHUB_ENV
-      - name: Build Storage Tidy VPK
-        run: cd $TDY && cmake -S . -B build && cmake --build build --verbose
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zerog_tidy
-          path: |
-            ${{ env.TDY }}/build/zerog_tidy.vpk
 
   combos_probe:
     runs-on: ubuntu-latest
@@ -474,40 +321,6 @@ jobs:
         with:
           name: vitacontrol_pro3_skprx
           path: /tmp/vc/build/vitacontrol.skprx
-
-  plugins:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    container: vitasdk/vitasdk:latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Merge zerog_part* folders into one tree (GitHub web upload limits files per commit)
-        run: |
-          set -e
-          parts=$(find . -maxdepth 2 -type d -name 'zerog_part*' -not -path './.git/*' | sort)
-          if [ -n "$parts" ]; then
-            mkdir -p zerog_merged
-            for d in $parts; do cp -a "$d"/. zerog_merged/; rm -rf "$d"; done
-            echo "merged: $(find zerog_merged -type f | wc -l) files"
-          fi
-      - name: Merge uploaded zerog_part folders into the repo root (does nothing if there are none)
-        run: |
-          for d in zerog_part*; do
-            if [ -d "$d" ]; then cp -r "$d"/. . && echo "merged $d"; fi
-          done
-      - name: Locate project
-        run: |
-          PLG=$(dirname "$(find . -path '*/vita/plugins/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")
-          [ "$PLG" = "." ] && { echo "vita/plugins not found"; exit 1; }
-          echo "PLG=$PLG" >> $GITHUB_ENV
-      - name: Build plugins VPK
-        run: cd $PLG && cmake -S . -B build && cmake --build build --verbose
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zerog_plugins
-          path: |
-            ${{ env.PLG }}/build/zerog_plugins.vpk
-
 
   lab:
     runs-on: ubuntu-latest
@@ -644,7 +457,8 @@ jobs:
             ${{ env.TXG }}/build/zerog_texgen.vpk
 
 
-  setup:
+  system:
+    # FLUX CAPACITOR: Setup, Plugins, Boot Doctor, Storage Tidy, Speedcheck, Perf and HUD settings in one app (they were 7 apps).
     runs-on: ubuntu-latest
     timeout-minutes: 20
     container: vitasdk/vitasdk:latest
@@ -660,13 +474,13 @@ jobs:
             echo "merged: $(find zerog_merged -type f | wc -l) files"
           fi
       - name: Locate the zerog folder (works whether it is the repo root or a subfolder)
-        run: echo "ZR=$(cd "$(dirname "$(find . -path '*/vita/setup/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")/../.." && pwd)" >> $GITHUB_ENV
-      - name: Build ZERO-G Setup (installs plugins and edits config.txt)
-        run: cd $ZR/vita/setup && cmake -S . -B build && cmake --build build --verbose
+        run: echo "ZR=$(cd "$(dirname "$(find . -path '*/vita/system/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")/../.." && pwd)" >> $GITHUB_ENV
+      - name: Build FLUX CAPACITOR
+        run: cd $ZR/vita/system && cmake -S . -B build && cmake --build build --verbose
       - uses: actions/upload-artifact@v4
         with:
-          name: zerog_setup_vpk
-          path: ${{ env.ZR }}/vita/setup/build/zerog_setup.vpk
+          name: zerog_fluxcap_vpk
+          path: ${{ env.ZR }}/vita/system/build/zerog_fluxcap.vpk
 
   suite:
     runs-on: ubuntu-latest
@@ -684,7 +498,7 @@ jobs:
             echo "merged: $(find zerog_merged -type f | wc -l) files"
           fi
       - name: Locate the zerog folder (works whether it is the repo root or a subfolder)
-        run: echo "ZR=$(cd "$(dirname "$(find . -path '*/vita/setup/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")/../.." && pwd)" >> $GITHUB_ENV
+        run: echo "ZR=$(cd "$(dirname "$(find . -path '*/vita/system/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")/../.." && pwd)" >> $GITHUB_ENV
       - name: PC link and smoke test of the combined suite (B5 + M1 + report)
         run: |
           apt-get update -qq && apt-get install -y -qq g++ >/dev/null 2>&1 || true
@@ -713,16 +527,51 @@ jobs:
             echo "merged: $(find zerog_merged -type f | wc -l) files"
           fi
       - name: Locate the zerog folder (works whether it is the repo root or a subfolder)
-        run: echo "ZR=$(cd "$(dirname "$(find . -path '*/vita/setup/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")/../.." && pwd)" >> $GITHUB_ENV
-      - name: Build upstream USB modules
-        run: sh $ZR/vita/usb/build_upstream.sh "$ZR/build/usb"
+        run: echo "ZR=$(cd "$(dirname "$(find . -path '*/vita/system/CMakeLists.txt' | awk '{print length($0), $0}' | sort -n | head -n1 | cut -d' ' -f2-)")/../.." && pwd)" >> $GITHUB_ENV
+      - name: Build upstream USB modules (with the TX patch, so CC REMOTE works with the kernel module Setup installs)
+        run: ZG_USB_TX_PATCH=1 sh $ZR/vita/usb/build_upstream.sh "$ZR/build/usb"
       - name: Build zgfx_audio with the USB bridge
         run: |
-          cd $ZR/vita/fx && cmake -S . -B build -DZGUSB_UPSTREAM_DIR=$ZR/vita/usb/upstream -DZGUSB_UPSTREAM_BUILD=$ZR/build/usb/b && cmake --build build --verbose
+          # build_upstream.sh applies the 44.1 kHz patch to a COPY at build/usb/src (ZGUSB_RATE=48000 builds stock upstream); point at that copy
+          RATEARG=""; [ "$(cat $ZR/build/usb/RATE.txt 2>/dev/null)" = 44100 ] && RATEARG="-DZGUSB_RATE_44100=ON"
+          echo "USB rate: $(cat $ZR/build/usb/RATE.txt 2>/dev/null)"
+          cd $ZR/vita/fx && cmake -S . -B build -DZGUSB_UPSTREAM_DIR=$ZR/build/usb/src -DZGUSB_UPSTREAM_BUILD=$ZR/build/usb/b $RATEARG && cmake --build build --verbose
+      - name: Build the HUD and calibration plugins for the pack (a failure here leaves them out, it does not stop the pack)
+        run: |
+          (cd $ZR/vita/hud && cmake -S . -B build && cmake --build build) || echo "HUD plugin did not build: left out of the pack"
+          (cd $ZR/vita/calib && cmake -S . -B build && cmake --build build) || echo "calibration plugin did not build: left out of the pack"
+      - name: Build the Quick Menu (PS button menu) FX widget for the pack (a failure here leaves it out, it does not stop the pack)
+        run: |
+          ( set -e
+            rm -rf /tmp/qmr /tmp/qmr_stubs
+            git clone -q https://github.com/Ibrahim778/QuickMenuReborn /tmp/qmr
+            cd /tmp/qmr && git checkout -q a3e067e
+            vita-libs-gen QuickMenuReborn.yml /tmp/qmr_stubs && make -C /tmp/qmr_stubs
+            cp /tmp/qmr_stubs/*.a $VITASDK/arm-vita-eabi/lib/
+            cd $ZR/vita/fx && cmake -S . -B buildq -DZGFX_BUILD_QMR=ON -DZGFX_QMR_DIR=/tmp/qmr/src && cmake --build buildq --target zgfx_qmr
+          ) || echo "::warning::zgfx_qmr.suprx did not build: the Quick Menu FX widget is not in this pack"
+      - name: Build patched VitaControl (8BitDo Pro 3) for the pack's optional folder (not installed by Setup unless moved up)
+        run: |
+          ( set -e
+            rm -rf /tmp/vc && git clone -q https://github.com/Hydr8gon/VitaControl /tmp/vc && cd /tmp/vc && git checkout -q 791a80bc21574f8265153998b4777343b0efd1c6
+            for p in vitacontrol_pro3 vitacontrol_bootguard vitacontrol_diag; do git apply "$ZR/vita/controller/pro3/$p.patch"; done
+            cmake -S . -B build && cmake --build build && sha256sum build/vitacontrol.skprx
+          ) || echo "::warning::vitacontrol.skprx did not build: not in this pack"
       - name: Assemble the plugin pack
         run: |
           cd $ZR && mkdir -p dist/plugins && cp build/usb/b/psvita_usb_audio_midi.skprx build/usb/b/psvita_usb_audio_midi_client.suprx vita/fx/build/*.skprx vita/fx/build/*.suprx dist/plugins/
+          cp vita/hud/build/zghud.suprx vita/calib/build/zgcal.suprx dist/plugins/ 2>/dev/null || true
+          cp vita/fx/buildq/zgfx_qmr.suprx dist/plugins/ 2>/dev/null && echo "zgfx_qmr.suprx in the pack" || echo "::warning::zgfx_qmr.suprx missing from the pack"
+          mkdir -p dist/optional && cp /tmp/vc/build/vitacontrol.skprx dist/optional/ 2>/dev/null || true
+          ls -la dist/plugins dist/optional
           sh make_pack.sh dist
+      - name: Check the pack against every file ZERO-G Setup installs (warns for each one missing)
+        run: |
+          cd $ZR && miss=0
+          for f in $(grep -o '{"[A-Za-z0-9_]*\.s[ku]prx"' include/zerog/setuplogic.h | tr -d '{"'); do
+            if [ -f dist/zerog_pack/$f ]; then echo "in pack:  $f"; elif [ -f dist/zerog_pack/optional/$f ]; then echo "optional: $f"; else echo "::warning::$f is listed in Setup but missing from zerog_pack"; miss=$((miss+1)); fi
+          done
+          echo "$miss Setup file(s) missing from the pack"
       - uses: actions/upload-artifact@v4
         with:
           name: zerog_pack_with_usb
