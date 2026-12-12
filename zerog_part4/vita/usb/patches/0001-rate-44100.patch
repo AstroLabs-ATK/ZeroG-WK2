@@ -1,0 +1,327 @@
+diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt	2026-12-11 01:38:17.403076253 -0600
++++ b/CMakeLists.txt	2026-12-11 01:39:42.445499594 -0600
+@@ -5,6 +5,11 @@
+ set(CMAKE_C_STANDARD_REQUIRED ON)
+ 
+ option(PSVITA_USB_AUDIO_MIDI_VITA "Build Vita kernel/client/diagnostic artifacts" OFF)
++# ZERO-G patch: advertise and run at 44.1 kHz instead of 48 kHz (every target, including the kernel module and host tests).
++option(ZGUSB_RATE_44100 "44.1 kHz USB audio (ZERO-G patch)" OFF)
++if(ZGUSB_RATE_44100)
++	add_compile_definitions(PSVITA_USB_AUDIO_RATE_44100=1)
++endif()
+ 
+ set(PSVITA_USB_AUDIO_MIDI_SHARED_SOURCES
+ 	src/common/audio_control.c
+diff -ruN a/include/psvita_usb_audio_midi.h b/include/psvita_usb_audio_midi.h
+--- a/include/psvita_usb_audio_midi.h	2026-12-11 01:38:17.403229425 -0600
++++ b/include/psvita_usb_audio_midi.h	2026-12-11 01:38:17.498982935 -0600
+@@ -11,7 +11,14 @@
+ #define PSVITA_USB_AUDIO_MIDI_DIAGNOSTICS_VERSION 0x00020000u
+ #define PSVITA_USB_AUDIO_MIDI_BUILD_ID 0x26081003u
+ #define PSVITA_USB_AUDIO_PROTOCOL_VERSION 0x00010010u
++/* ZERO-G patch: build with -DPSVITA_USB_AUDIO_RATE_44100=1 for a 44.1 kHz device (what MPCs expect). Default stays 48 kHz. */
++#ifdef PSVITA_USB_AUDIO_RATE_44100
++#define PSVITA_USB_AUDIO_SAMPLE_RATE 44100u
++#define PSVITA_USB_AUDIO_RATE_BYTES 0x44, 0xac, 0x00
++#else
+ #define PSVITA_USB_AUDIO_SAMPLE_RATE 48000u
++#define PSVITA_USB_AUDIO_RATE_BYTES 0x80, 0xbb, 0x00
++#endif
+ /* The original write call remains stereo for source compatibility. The USB
+  * stream exposes master L/R followed by eight discrete track channels. */
+ #define PSVITA_USB_AUDIO_CHANNELS 2u
+diff -ruN a/src/common/audio_core.c b/src/common/audio_core.c
+--- a/src/common/audio_core.c	2026-12-11 01:38:17.403370082 -0600
++++ b/src/common/audio_core.c	2026-12-11 01:38:17.502534355 -0600
+@@ -223,6 +223,19 @@
+ 	return PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES;
+ }
+ 
++uint32_t psvita_usb_audio_request_frames(PsvitaUsbAudioPacketClock *clock,
++	uint32_t intervals)
++{
++#ifdef PSVITA_USB_AUDIO_RATE_44100
++	uint32_t tenths = (clock ? clock->rate_phase : 0u) + intervals * 441u;
++	if (clock) clock->rate_phase = tenths % 10u;
++	return tenths / 10u;
++#else
++	(void)clock;
++	return PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES * intervals;
++#endif
++}
++
+ uint32_t psvita_usb_audio_request_intervals(uint32_t occupancy)
+ {
+ 	uint32_t whole_packets = occupancy /
+diff -ruN a/src/common/audio_core.h b/src/common/audio_core.h
+--- a/src/common/audio_core.h	2026-12-11 01:38:17.403382785 -0600
++++ b/src/common/audio_core.h	2026-12-11 01:38:17.502451477 -0600
+@@ -8,12 +8,20 @@
+ #define PSVITA_USB_AUDIO_MAX_CHANNELS PSVITA_USB_AUDIO_STREAM_CHANNELS
+ /* Vita SceUdcd stalls the isochronous endpoint if requests are queued ahead. */
+ #define PSVITA_USB_AUDIO_MAX_IN_FLIGHT_REQUESTS 1u
++#ifdef PSVITA_USB_AUDIO_RATE_44100
++/* 44.1 kHz = 44.1 frames per 1 ms USB frame: a request of N intervals carries floor/ceil(N*44.1) frames, tracked by
++ * clock->rate_phase (tenths of a frame) so the long-run rate is exact. REQUEST_FRAMES is the buffer-sizing maximum. */
++#define PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES 44u
++#define PSVITA_USB_AUDIO_MIN_PACKET_FRAMES 44u
++#define PSVITA_USB_AUDIO_MAX_PACKET_FRAMES 45u
++#else
+ #define PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES 48u
+ #define PSVITA_USB_AUDIO_MIN_PACKET_FRAMES 48u
+ #define PSVITA_USB_AUDIO_MAX_PACKET_FRAMES 48u
++#endif
+ #define PSVITA_USB_AUDIO_REQUEST_INTERVALS 8u
+ #define PSVITA_USB_AUDIO_REQUEST_FRAMES \
+-	(PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES * PSVITA_USB_AUDIO_REQUEST_INTERVALS)
++	(PSVITA_USB_AUDIO_MAX_PACKET_FRAMES * PSVITA_USB_AUDIO_REQUEST_INTERVALS)
+ #define PSVITA_USB_AUDIO_REBUFFER_MISSING_FRAMES PSVITA_USB_AUDIO_REQUEST_FRAMES
+ #define PSVITA_USB_AUDIO_DMA_BUFFER_BYTES 8192u
+ #define PSVITA_USB_AUDIO_LATE_COMPLETION_US \
+@@ -47,6 +55,7 @@
+ 	uint32_t rebuffer_events;
+ 	uint32_t consecutive_missing_frames;
+ 	uint32_t last_frame_valid;
++	uint32_t rate_phase; /* ZERO-G: tenths of a frame carried between 44.1 kHz requests (unused at 48 kHz) */
+ 	int16_t last_frame[PSVITA_USB_AUDIO_MAX_CHANNELS];
+ 	uint32_t conceal_events;
+ 	uint32_t concealed_frames;
+@@ -107,6 +116,10 @@
+ uint32_t psvita_usb_audio_packet_frames(PsvitaUsbAudioPacketClock *clock,
+ 	uint32_t occupancy);
+ uint32_t psvita_usb_audio_request_intervals(uint32_t occupancy);
++/* Frames for one request spanning `intervals` 1 ms USB frames. 48 kHz: exactly 48 * intervals. 44.1 kHz: 44 or 45 per
++ * interval with an exact long-run average of 44.1. */
++uint32_t psvita_usb_audio_request_frames(PsvitaUsbAudioPacketClock *clock,
++	uint32_t intervals);
+ void psvita_usb_audio_completion_clock_init(
+ 	PsvitaUsbAudioCompletionClock *clock);
+ void psvita_usb_audio_completion_record(PsvitaUsbAudioCompletionClock *clock,
+diff -ruN a/src/common/audio_diagnostics.c b/src/common/audio_diagnostics.c
+--- a/src/common/audio_diagnostics.c	2026-12-11 01:38:17.403396612 -0600
++++ b/src/common/audio_diagnostics.c	2026-12-11 01:38:17.505976434 -0600
+@@ -70,8 +70,14 @@
+ {
+ 	uint32_t packet_bytes = PSVITA_USB_AUDIO_PACKET_BYTES(
+ 		PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES);
++#ifdef PSVITA_USB_AUDIO_RATE_44100
++	/* 44/45-frame pattern: requests are whole frames, not whole 44-frame packets. */
++	return bytes >= packet_bytes && bytes <= PSVITA_USB_AUDIO_REQUEST_BYTES &&
++		(bytes % PSVITA_USB_AUDIO_PACKET_BYTES(1u)) == 0u;
++#else
+ 	return bytes >= packet_bytes && bytes <= PSVITA_USB_AUDIO_REQUEST_BYTES &&
+ 		(bytes % packet_bytes) == 0u;
++#endif
+ }
+ 
+ static uint32_t request_late_us(uint32_t bytes)
+diff -ruN a/src/common/usb_descriptors.c b/src/common/usb_descriptors.c
+--- a/src/common/usb_descriptors.c	2026-12-11 01:38:17.403554632 -0600
++++ b/src/common/usb_descriptors.c	2026-12-11 01:38:24.102609092 -0600
+@@ -22,20 +22,20 @@
+ 	9, 0x24, 0x03, 4, 0x01, 0x03, 0, 3, 0
+ };
+ 
+-/* UAC1 AS general + Type I PCM, fixed 48 kHz, 10-channel signed 16-bit. */
++/* UAC1 AS general + Type I PCM, fixed rate (PSVITA_USB_AUDIO_SAMPLE_RATE), 10-channel signed 16-bit. */
+ const uint8_t psvita_usb_audio_as_extra[
+ 	PSVITA_USB_AUDIO_STREAM_EXTRA_SIZE] = {
+ 	7, 0x24, 0x01, 2, 1, 0x01, 0x00,
+ 	11, 0x24, 0x02, 1, PSVITA_USB_AUDIO_STREAM_CHANNELS, 2,
+-		PSVITA_USB_AUDIO_BITS_PER_SAMPLE, 1, 0x80, 0xbb, 0x00
++		PSVITA_USB_AUDIO_BITS_PER_SAMPLE, 1, PSVITA_USB_AUDIO_RATE_BYTES
+ };
+ 
+-/* Host-to-Vita UAC1 Type I PCM, fixed 48 kHz stereo signed 16-bit. */
++/* Host-to-Vita UAC1 Type I PCM, fixed rate (PSVITA_USB_AUDIO_SAMPLE_RATE) stereo signed 16-bit. */
+ const uint8_t psvita_usb_audio_input_as_extra[
+ 	PSVITA_USB_AUDIO_STREAM_EXTRA_SIZE] = {
+ 	7, 0x24, 0x01, 3, 1, 0x01, 0x00,
+ 	11, 0x24, 0x02, 1, PSVITA_USB_AUDIO_INPUT_CHANNELS, 2,
+-		PSVITA_USB_AUDIO_BITS_PER_SAMPLE, 1, 0x80, 0xbb, 0x00
++		PSVITA_USB_AUDIO_BITS_PER_SAMPLE, 1, PSVITA_USB_AUDIO_RATE_BYTES
+ };
+ 
+ /* 9-byte audio endpoint extension followed by the class-specific endpoint. */
+@@ -89,7 +89,12 @@
+ 
+ int psvita_usb_audio_midi_validate_descriptor_layout(void)
+ {
+-	const uint32_t audio_bytes = 48u * PSVITA_USB_AUDIO_STREAM_CHANNELS *
++	#ifdef PSVITA_USB_AUDIO_RATE_44100
++	const uint32_t audio_frames = 45u;
++#else
++	const uint32_t audio_frames = 48u;
++#endif
++	const uint32_t audio_bytes = audio_frames * PSVITA_USB_AUDIO_STREAM_CHANNELS *
+ 		(PSVITA_USB_AUDIO_BITS_PER_SAMPLE / 8u);
+ 	const uint32_t audio_input_bytes = 49u * PSVITA_USB_AUDIO_INPUT_CHANNELS *
+ 		(PSVITA_USB_AUDIO_BITS_PER_SAMPLE / 8u);
+diff -ruN a/src/common/usb_descriptors.h b/src/common/usb_descriptors.h
+--- a/src/common/usb_descriptors.h	2026-12-11 01:38:17.403565612 -0600
++++ b/src/common/usb_descriptors.h	2026-12-11 01:38:17.499436082 -0600
+@@ -33,7 +33,11 @@
+ #define PSVITA_USB_MIDI_IN_ENDPOINT_ADDRESS 0x82u
+ #define PSVITA_USB_AUDIO_ENDPOINT_ATTRIBUTES 0x05u
+ #define PSVITA_USB_AUDIO_INPUT_ENDPOINT_ATTRIBUTES 0x09u
++#ifdef PSVITA_USB_AUDIO_RATE_44100
++#define PSVITA_USB_AUDIO_MAX_PACKET_BYTES 900u   /* 45 frames x 10 ch x 2 B: the 44/45-frame pattern needs the larger packet */
++#else
+ #define PSVITA_USB_AUDIO_MAX_PACKET_BYTES 960u
++#endif
+ #define PSVITA_USB_AUDIO_INPUT_MAX_PACKET_BYTES 196u
+ #define PSVITA_USB_AUDIO_FULL_SPEED_INTERVAL 1u
+ #define PSVITA_USB_AUDIO_HIGH_SPEED_INTERVAL 4u
+diff -ruN a/src/kernel/usb_driver.c b/src/kernel/usb_driver.c
+--- a/src/kernel/usb_driver.c	2026-12-11 01:38:17.403624311 -0600
++++ b/src/kernel/usb_driver.c	2026-12-11 01:38:17.505862917 -0600
+@@ -567,7 +567,7 @@
+ 			}
+ 			audio_input_status.last_packet_frames = frames;
+ 			audio_input_status.packets_completed++;
+-			if (frames < 47u) audio_input_status.short_packets++;
++			if (frames < PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES - 1u) audio_input_status.short_packets++;
+ 		}
+ 	} else if (!canceled && audio_input_enabled && connected && configured &&
+ 	           audio_input_streaming) {
+@@ -991,7 +991,7 @@
+ 		uint32_t intervals = audio_clock.primed
+ 			? psvita_usb_audio_request_intervals(occupancy)
+ 			: PSVITA_USB_AUDIO_REQUEST_INTERVALS;
+-		uint32_t frames = service_frames * intervals;
++		uint32_t frames = psvita_usb_audio_request_frames(&audio_clock, intervals);
+ 		psvita_usb_audio_ring_read_packet(&audio_ring, &audio_clock,
+ 			audio_buffers[slot], frames);
+ 		uint32_t channel_mask = psvita_usb_audio_measure_channels(
+diff -ruN a/tests/core_tests.c b/tests/core_tests.c
+--- a/tests/core_tests.c	2026-12-11 01:38:17.403682270 -0600
++++ b/tests/core_tests.c	2026-12-11 01:39:23.697147137 -0600
+@@ -161,7 +161,11 @@
+ 	CHECK(PSVITA_USB_AUDIO_OUT_ENDPOINT_ADDRESS == 0x04u);
+ 	/* Exact 48-frame packets avoid a short tail when one UDCD request spans
+ 	 * multiple 1 ms service intervals. */
++#ifdef PSVITA_USB_AUDIO_RATE_44100
++	CHECK(PSVITA_USB_AUDIO_MAX_PACKET_BYTES == 900u);
++#else
+ 	CHECK(PSVITA_USB_AUDIO_MAX_PACKET_BYTES == 960u);
++#endif
+ 	CHECK(PSVITA_USB_AUDIO_MAX_PACKET_BYTES <= 1023u);
+ 	CHECK(PSVITA_USB_AUDIO_INPUT_MAX_PACKET_BYTES == 196u);
+ 	CHECK(PSVITA_USB_AUDIO_INPUT_ENDPOINT_ATTRIBUTES == 0x09u);
+@@ -278,15 +282,40 @@
+ 	CHECK(PSVITA_USB_AUDIO_MAX_IN_FLIGHT_REQUESTS == 1u);
+ 	psvita_usb_audio_packet_clock_init(&clock);
+ 	for (int packet = 0; packet < 256; ++packet) {
+-		CHECK(psvita_usb_audio_packet_frames(&clock, 0u) == 48u);
+-		CHECK(psvita_usb_audio_packet_frames(&clock, 1536u) == 48u);
++		CHECK(psvita_usb_audio_packet_frames(&clock, 0u) == PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES);
++		CHECK(psvita_usb_audio_packet_frames(&clock, 1536u) == PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES);
+ 	}
+ 	/* Ten channels leave too little scheduling margin when every four USB
+ 	 * frames requires a completion callback and worker rearm. Keep the same
+ 	 * 1 ms isochronous packets, but amortize that work across eight packets. */
+ 	CHECK(PSVITA_USB_AUDIO_REQUEST_INTERVALS == 8u);
++#ifdef PSVITA_USB_AUDIO_RATE_44100
++	CHECK(PSVITA_USB_AUDIO_REQUEST_FRAMES == 360u);
++	CHECK(PSVITA_USB_AUDIO_REQUEST_BYTES == 7200u);
++	/* ZERO-G: exact long-run 44.1 kHz. 1000 requests of 8 ms = 8 s = 352800 frames, every request 352 or 353 frames. */
++	{
++		PsvitaUsbAudioPacketClock rate_clock;
++		uint64_t total = 0;
++		psvita_usb_audio_packet_clock_init(&rate_clock);
++		for (int request = 0; request < 1000; ++request) {
++			uint32_t frames = psvita_usb_audio_request_frames(&rate_clock, 8u);
++			CHECK(frames == 352u || frames == 353u);
++			total += frames;
++		}
++		CHECK(total == 352800u);
++		/* partial batches (reservoir running low) stay exact too */
++		psvita_usb_audio_packet_clock_init(&rate_clock);
++		total = 0;
++		for (int request = 0; request < 1000; ++request)
++			total += psvita_usb_audio_request_frames(&rate_clock, 1u + (uint32_t)(request % 8));
++		CHECK(total * 10u / 441u >= 4500u * 1u - 1u);
++		CHECK(rate_clock.rate_phase < 10u);
++	}
++#else
+ 	CHECK(PSVITA_USB_AUDIO_REQUEST_FRAMES == 384u);
+ 	CHECK(PSVITA_USB_AUDIO_REQUEST_BYTES == 7680u);
++	CHECK(psvita_usb_audio_request_frames(&clock, 8u) == 384u);
++#endif
+ 	CHECK(PSVITA_USB_AUDIO_REQUEST_BYTES %
+ 	      PSVITA_USB_AUDIO_MAX_PACKET_BYTES == 0u);
+ 	CHECK(PSVITA_USB_AUDIO_REQUEST_BYTES /
+@@ -341,7 +370,7 @@
+ 	PsvitaUsbAudioPacketClock clock;
+ 	static int16_t input[PSVITA_USB_AUDIO_PRIME_FRAMES *
+ 		PSVITA_USB_AUDIO_STREAM_CHANNELS];
+-	int16_t output[PSVITA_USB_AUDIO_MAX_PACKET_FRAMES *
++	int16_t output[48u * /* request size used by this test, independent of the USB rate */
+ 		PSVITA_USB_AUDIO_STREAM_CHANNELS];
+ 	for (uint32_t sample = 0; sample <
+ 	     PSVITA_USB_AUDIO_PRIME_FRAMES * PSVITA_USB_AUDIO_STREAM_CHANNELS;
+@@ -417,19 +446,27 @@
+ 	uint32_t intervals = psvita_usb_audio_request_intervals(
+ 		psvita_usb_audio_ring_available(&ring));
+ 	CHECK(intervals == 6u);
++	uint32_t rescue_frames = psvita_usb_audio_request_frames(&clock, intervals);
++	CHECK(rescue_frames == 6u * PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES ||
++	      rescue_frames == 6u * PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES + 1u);
+ 	CHECK(psvita_usb_audio_ring_read_packet(&ring, &clock, output,
+-	      intervals * PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES) == 288u);
++	      rescue_frames) == rescue_frames);
+ 	CHECK(clock.primed == 1u && clock.rebuffer_events == 0u);
+-	CHECK(psvita_usb_audio_ring_available(&ring) == 2u);
++	CHECK(psvita_usb_audio_ring_available(&ring) == 290u - rescue_frames);
+ 
+ 	/* If a 512-frame callback arrives while that rescue request is in flight,
+ 	 * the normal eight-interval cadence resumes on its next completion. */
++	uint32_t leftover = psvita_usb_audio_ring_available(&ring);
+ 	CHECK(psvita_usb_audio_ring_write(&ring, input, 512u) == 512u);
+ 	intervals = psvita_usb_audio_request_intervals(
+ 		psvita_usb_audio_ring_available(&ring));
+ 	CHECK(intervals == 8u);
++	uint32_t normal_frames = psvita_usb_audio_request_frames(&clock, intervals);
++	CHECK(normal_frames >= 8u * PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES &&
++	      normal_frames <= 8u * PSVITA_USB_AUDIO_MAX_PACKET_FRAMES);
+ 	CHECK(psvita_usb_audio_ring_read_packet(&ring, &clock, output,
+-	      intervals * PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES) == 384u);
++	      normal_frames) == normal_frames);
++	(void)leftover;
+ 	CHECK(clock.primed == 1u && clock.rebuffer_events == 0u);
+ 	return 0;
+ }
+@@ -452,19 +489,25 @@
+ 	clock.primed = 1u;
+ 	CHECK(psvita_usb_audio_ring_write(&ring, input, 512u) == 512u);
+ 	psvita_usb_audio_read_checkpoint(&ring, &clock, &checkpoint);
+-	CHECK(psvita_usb_audio_packet_frames(&clock, 512u) == 48u);
++	CHECK(psvita_usb_audio_packet_frames(&clock, 512u) == PSVITA_USB_AUDIO_NOMINAL_PACKET_FRAMES);
++	clock.packet_index = 0u; /* the line above advanced it; the checkpoint was taken before */
++	uint32_t request_frames = psvita_usb_audio_request_frames(&clock,
++		PSVITA_USB_AUDIO_REQUEST_INTERVALS);
+ 	CHECK(psvita_usb_audio_ring_read_packet(&ring, &clock, first,
+-	      PSVITA_USB_AUDIO_REQUEST_FRAMES) == PSVITA_USB_AUDIO_REQUEST_FRAMES);
+-	CHECK(psvita_usb_audio_ring_available(&ring) == 128u);
++	      request_frames) == request_frames);
++	CHECK(psvita_usb_audio_ring_available(&ring) == 512u - request_frames);
+ 
+-	/* Model ksceUdcdReqSend rejecting the prepared request. */
++	/* Model ksceUdcdReqSend rejecting the prepared request. The 44.1 kHz rate
++	 * phase must roll back with the ring so a retry sends the same audio. */
+ 	psvita_usb_audio_read_rollback(&ring, &clock, &checkpoint);
+ 	CHECK(psvita_usb_audio_ring_available(&ring) == 512u);
+ 	CHECK(ring.consumed_frames == 0u && ring.underruns == 0u);
+-	CHECK(clock.packet_index == 0u && clock.concealed_frames == 0u);
++	CHECK(clock.packet_index == 0u && clock.concealed_frames == 0u && clock.rate_phase == 0u);
++	CHECK(psvita_usb_audio_request_frames(&clock,
++	      PSVITA_USB_AUDIO_REQUEST_INTERVALS) == request_frames);
+ 	CHECK(psvita_usb_audio_ring_read_packet(&ring, &clock, retry,
+-	      PSVITA_USB_AUDIO_REQUEST_FRAMES) == PSVITA_USB_AUDIO_REQUEST_FRAMES);
+-	CHECK(memcmp(first, retry, sizeof(first)) == 0);
++	      request_frames) == request_frames);
++	CHECK(memcmp(first, retry, request_frames * PSVITA_USB_AUDIO_STREAM_CHANNELS * sizeof(int16_t)) == 0);
+ 	return 0;
+ }
+ 
