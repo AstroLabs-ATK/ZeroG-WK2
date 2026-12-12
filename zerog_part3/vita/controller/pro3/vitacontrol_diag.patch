@@ -1,0 +1,41 @@
+diff --git a/src/controller.cpp b/src/controller.cpp
+index b5fcbe1..e1cf0b0 100644
+--- a/src/controller.cpp
++++ b/src/controller.cpp
+@@ -22,6 +22,10 @@ Controller *Controller::makeController(uint32_t mac0, uint32_t mac1, int port)
+     uint16_t id[2];
+     ksceBtGetVidPid(mac0, mac1, id);
+ 
++    // Any 8BitDo product id is tried with the Pro 3 driver (the driver ignores reports that are not id 0x04 of the expected length)
++    if (id[0] == 0x2DC8 && id[1] != 0x6009)
++        return new(Mempool::alloc(sizeof(EightBitDoPro3Controller))) EightBitDoPro3Controller(mac0, mac1, port);
++
+     // Match the VID and PID to a controller type, and create one if it exists
+     switch ((id[0] << 16) | id[1])
+     {
+diff --git a/src/main.cpp b/src/main.cpp
+index 5d1994e..28cc95b 100755
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -320,6 +320,21 @@ static int bluetoothCallback(int notifyId, int notifyCount, int notifyArg, void
+             // Try to create a controller instance for the device
+             if (!controllers[cont])
+                 controllers[cont] = Controller::makeController(event.mac0, event.mac1, cont);
++
++            // Diagnostics: note what the Bluetooth stack reported for this device and whether a driver was made
++            {
++                uint16_t seen[2] = {0, 0};
++                ksceBtGetVidPid(event.mac0, event.mac1, seen);
++                static const char hex[] = "0123456789ABCDEF";
++                char note[40] = "vid=0000 pid=0000 driver=no\n";
++                for (int i = 0; i < 4; i++)
++                {
++                    note[4 + i]  = hex[(seen[0] >> (12 - 4 * i)) & 0xF];
++                    note[13 + i] = hex[(seen[1] >> (12 - 4 * i)) & 0xF];
++                }
++                if (controllers[cont]) memcpy(note + 25, "yes\n", 5);
++                guardWrite("ux0:data/vitacontrol_lastpair.txt", note);
++            }
+             break;
+ 
+         case 0x06: // Connection terminated
